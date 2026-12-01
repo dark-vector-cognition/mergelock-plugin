@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mergelock",
+  "displayName": "MergeLock",
+  "version": "1.0.0",
+  "description": "Deterministic git diff integrity checks (0 LLMs, 0 raw diffs stored) and cryptographic Ed25519 receipt verification via the MergeLock Remote MCP clearinghouse.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Verify my uncommitted git diff with MergeLock before I open a pull request.",
+    "Check my current branch diff against main with MergeLock and list any integrity findings.",
+    "Verify this mergelock-receipt JSON against MergeLock's official Ed25519 public keys."
+  ],
+  "author": {
+    "name": "Dark Vector Cognition",
+    "email": "hello@darkvectorcognition.ai",
+    "url": "https://darkvectorcognition.ai/mergelock/"
+  },
+  "homepage": "https://darkvectorcognition.ai/mergelock/",
+  "repository": "https://github.com/dark-vector-cognition/mergelock-plugin",
+  "license": "MIT",
+  "keywords": [
+    "mergelock",
+    "git-diff",
+    "code-integrity",
+    "ed25519",
+    "pull-requests",
+    "mcp"
+  ]
+}

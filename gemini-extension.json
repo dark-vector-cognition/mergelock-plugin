@@ -1,0 +1,11 @@
+{
+  "name": "mergelock",
+  "version": "1.0.0",
+  "description": "Deterministic git diff integrity checks (0 LLMs, 0 raw diffs stored) and cryptographic Ed25519 receipt verification via the MergeLock Remote MCP clearinghouse.",
+  "mcpServers": {
+    "mergelock": {
+      "httpUrl": "https://mergelock.darkvectorcognition.ai/mcp",
+      "timeout": 30000
+    }
+  }
+}
