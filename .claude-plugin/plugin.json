@@ -1,0 +1,27 @@
+{
+  "name": "mergelock",
+  "version": "1.0.0",
+  "description": "Deterministic git diff integrity checks (0 LLMs, 0 raw diffs stored) and cryptographic Ed25519 receipt verification via the MergeLock Remote MCP clearinghouse.",
+  "author": {
+    "name": "Dark Vector Cognition",
+    "email": "hello@darkvectorcognition.ai",
+    "url": "https://darkvectorcognition.ai/mergelock/"
+  },
+  "homepage": "https://darkvectorcognition.ai/mergelock/",
+  "repository": "https://github.com/dark-vector-cognition/mergelock-plugin",
+  "license": "MIT",
+  "keywords": [
+    "mergelock",
+    "git-diff",
+    "code-integrity",
+    "ed25519",
+    "pull-requests",
+    "mcp"
+  ],
+  "mcpServers": {
+    "mergelock": {
+      "type": "http",
+      "url": "https://mergelock.darkvectorcognition.ai/mcp"
+    }
+  }
+}

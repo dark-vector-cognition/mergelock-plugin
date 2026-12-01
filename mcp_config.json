@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "mergelock": {
+      "serverUrl": "https://mergelock.darkvectorcognition.ai/mcp"
+    }
+  }
+}

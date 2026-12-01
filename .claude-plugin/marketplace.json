@@ -1,0 +1,15 @@
+{
+  "name": "mergelock",
+  "description": "MergeLock: deterministic git diff integrity clearinghouse and Ed25519 receipt verifier.",
+  "owner": {
+    "name": "Dark Vector Cognition",
+    "email": "hello@darkvectorcognition.ai"
+  },
+  "plugins": [
+    {
+      "name": "mergelock",
+      "source": "./",
+      "description": "Pre-flight local git diffs for weakened tests, CI bypasses, assertion spoofing, permissive SQL RLS policies, leaked credentials, and unbacked PR file claims, or verify signed Ed25519 receipts."
+    }
+  ]
+}
