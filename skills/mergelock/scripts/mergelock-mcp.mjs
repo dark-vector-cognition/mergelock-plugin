@@ -11,6 +11,8 @@ const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 const SAFE_REF_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 const MLK_KEY_RE = /^mlk_[A-Za-z0-9_-]{20,128}$/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const LOSSLESS_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function validateMcpEndpointUrl(rawUrl) {
   let parsed;
@@ -49,12 +51,12 @@ export function validateGitRef(ref) {
   return trimmed;
 }
 
-function runGit(repoDir, args, allowExitOne = false) {
+function runGit(repoDir, args, allowExitOne = false, maxBuffer = GIT_MAX_BUFFER) {
   try {
     return execFileSync("git", args, {
       cwd: repoDir,
       encoding: "buffer",
-      maxBuffer: GIT_MAX_BUFFER,
+      maxBuffer,
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (err) {
@@ -71,21 +73,129 @@ function runGit(repoDir, args, allowExitOne = false) {
   }
 }
 
+function trimBufferToCompleteFileSections(buf) {
+  if (buf.byteLength === 0) return buf;
+  const marker = Buffer.from("\ndiff --git ", "utf8");
+  const lastIdx = buf.lastIndexOf(marker);
+  if (lastIdx > 0) {
+    return buf.subarray(0, lastIdx + 1);
+  }
+  return Buffer.alloc(0);
+}
+
+function runGitDiffBuffer(repoDir, args, partialReasons, maxBuffer = GIT_MAX_BUFFER) {
+  try {
+    return execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "buffer",
+      maxBuffer,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    const isMaxBuf =
+      err &&
+      typeof err === "object" &&
+      (err.code === "ENOBUFS" ||
+        err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+        /maxBuffer/i.test(String(err.message || "")));
+    if (isMaxBuf) {
+      partialReasons.push(
+        `Git diff output exceeded ${maxBuffer.toLocaleString("en-US")}-byte capture buffer and was truncated.`
+      );
+      const partialStdout = Buffer.isBuffer(err.stdout) ? err.stdout : Buffer.alloc(0);
+      return trimBufferToCompleteFileSections(partialStdout);
+    }
+    const stderr =
+      err && typeof err === "object" && Buffer.isBuffer(err.stderr)
+        ? err.stderr.toString("utf8").trim()
+        : err instanceof Error
+          ? err.message
+          : "git diff failed";
+    throw new Error(stderr || "git diff failed");
+  }
+}
+
+function splitDiffSectionBuffers(buf) {
+  if (buf.byteLength === 0) return [];
+  const startMarker = Buffer.from("diff --git ", "utf8");
+  const nextMarker = Buffer.from("\ndiff --git ", "utf8");
+  if (!buf.subarray(0, startMarker.byteLength).equals(startMarker)) {
+    return [buf];
+  }
+  const sections = [];
+  let pos = 0;
+  while (pos < buf.byteLength) {
+    const idx = buf.indexOf(nextMarker, pos);
+    if (idx === -1) {
+      sections.push(buf.subarray(pos));
+      break;
+    }
+    sections.push(buf.subarray(pos, idx + 1));
+    pos = idx + 1;
+  }
+  return sections;
+}
+
+function decodeDiffBufferLossless(buf, partialReasons) {
+  if (buf.byteLength === 0) return "";
+  try {
+    return LOSSLESS_UTF8_DECODER.decode(buf);
+  } catch {
+    const sections = splitDiffSectionBuffers(buf);
+    const decodedSections = [];
+    for (const sec of sections) {
+      try {
+        decodedSections.push(LOSSLESS_UTF8_DECODER.decode(sec));
+      } catch {
+        partialReasons.push("Skipped diff section containing non-UTF-8 byte sequences.");
+      }
+    }
+    return decodedSections.join("");
+  }
+}
+
 export function assertPlainUnifiedDiff(diffText) {
   if (!diffText) return;
   if (!diffText.startsWith("diff --git ")) {
     throw new Error("ANSI escape sequences or non-standard output detected in Git diff headers.");
   }
-  for (const line of diffText.split("\n")) {
-    if (!line) continue;
-    const prefix = line[0];
-    const isContentLine =
-      (prefix === "+" && !line.startsWith("+++ ")) ||
-      (prefix === "-" && !line.startsWith("--- ")) ||
-      prefix === " " ||
-      prefix === "\\";
-    if (!isContentLine && line.includes("\x1b")) {
+  let remainingOld = 0;
+  let remainingNew = 0;
+  const lines = diffText.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length === 0 && i === lines.length - 1) continue;
+
+    if (remainingOld > 0 || remainingNew > 0) {
+      const prefix = line[0];
+      if (prefix === "+") {
+        remainingNew = Math.max(0, remainingNew - 1);
+        continue;
+      }
+      if (prefix === "-") {
+        remainingOld = Math.max(0, remainingOld - 1);
+        continue;
+      }
+      if (prefix === " ") {
+        remainingOld = Math.max(0, remainingOld - 1);
+        remainingNew = Math.max(0, remainingNew - 1);
+        continue;
+      }
+      if (prefix === "\\") {
+        continue;
+      }
+      // Unexpected transition before hunk finished; fall through to header inspection.
+      remainingOld = 0;
+      remainingNew = 0;
+    }
+
+    if (line.includes("\x1b")) {
       throw new Error("ANSI escape sequences detected in Git diff headers; ensure plain unified diff output.");
+    }
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      remainingOld = hunkMatch[2] === undefined ? 1 : Number.parseInt(hunkMatch[2], 10);
+      remainingNew = hunkMatch[4] === undefined ? 1 : Number.parseInt(hunkMatch[4], 10);
     }
   }
 }
@@ -128,10 +238,9 @@ function resolveHeadShaOrNull(repoDir) {
 }
 
 function buildUntrackedFilePatch(relPosixPath, contentUtf8) {
-  const normalized = contentUtf8.replace(/\r\n/g, "\n");
-  const hasTrailingNewline = normalized.endsWith("\n");
-  const body = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
-  const lines = body.length === 0 && !hasTrailingNewline ? [] : body.split("\n");
+  const hasTrailingLf = contentUtf8.endsWith("\n");
+  const body = hasTrailingLf ? contentUtf8.slice(0, -1) : contentUtf8;
+  const lines = body.length === 0 && !hasTrailingLf ? [] : body.split("\n");
   if (lines.length === 0) {
     return [
       `diff --git a/${relPosixPath} b/${relPosixPath}`,
@@ -143,7 +252,7 @@ function buildUntrackedFilePatch(relPosixPath, contentUtf8) {
   }
   const hunkHeader = `@@ -0,0 +1,${lines.length} @@`;
   const plusLines = lines.map((l) => `+${l}`);
-  if (!hasTrailingNewline) {
+  if (!hasTrailingLf) {
     plusLines.push("\\ No newline at end of file");
   }
   return [
@@ -157,16 +266,30 @@ function buildUntrackedFilePatch(relPosixPath, contentUtf8) {
   ].join("\n");
 }
 
-function truncateAtSafeBoundary(chunks, partialReasons) {
-  let combined = chunks.filter(Boolean).join("\n");
-  if (combined.length > 0 && !combined.endsWith("\n")) {
-    combined += "\n";
+function joinPreservingChunks(chunks) {
+  let out = "";
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    if (out.length > 0 && !out.endsWith("\n")) {
+      out += "\n";
+    }
+    out += chunk;
   }
+  if (out.length > 0 && !out.endsWith("\n")) {
+    out += "\n";
+  }
+  return out;
+}
+
+function truncateAtSafeBoundary(chunks, partialReasons) {
+  const combined = joinPreservingChunks(chunks);
   const totalBytes = Buffer.byteLength(combined, "utf8");
   if (totalBytes <= MAX_DIFF_BYTES) {
     return combined;
   }
-  partialReasons.push(`Diff exceeded ${MAX_DIFF_BYTES} bytes (${totalBytes} bytes) and was truncated at a file boundary.`);
+  partialReasons.push(
+    `Diff exceeded ${MAX_DIFF_BYTES} bytes (${totalBytes} bytes) and was truncated at a file boundary.`
+  );
   const fileSections = combined.split(/(?=^diff --git )/m).filter(Boolean);
   let kept = "";
   for (const section of fileSections) {
@@ -180,6 +303,7 @@ function truncateAtSafeBoundary(chunks, partialReasons) {
 
 export function captureGitDiff(options) {
   const repoDir = path.resolve(options.repoDir || ".");
+  const maxGitBuffer = options.maxGitBuffer || GIT_MAX_BUFFER;
   const topLevel = runGit(repoDir, ["rev-parse", "--show-toplevel"]).toString("utf8").trim();
   const repoName = deriveSafeRepoName(topLevel);
   const partialReasons = [];
@@ -192,16 +316,21 @@ export function captureGitDiff(options) {
     "--dst-prefix=b/",
   ];
 
-  if (options.baseRef) {
+  if (options.baseRef !== undefined && options.baseRef !== null) {
     const baseRef = validateGitRef(options.baseRef);
     const headSha = resolveHeadShaOrNull(topLevel);
     if (!headSha) {
       throw new Error("Cannot capture branch diff: repository HEAD has no commits yet.");
     }
-    const rawBuf = runGit(topLevel, ["diff", ...diffFlags, `${baseRef}...${headSha}`, "--"]);
-    const rawText = rawBuf.toString("utf8");
+    const rawBuf = runGitDiffBuffer(
+      topLevel,
+      ["diff", ...diffFlags, `${baseRef}...${headSha}`, "--"],
+      partialReasons,
+      maxGitBuffer
+    );
+    const rawText = decodeDiffBufferLossless(rawBuf, partialReasons);
     assertPlainUnifiedDiff(rawText);
-    const diff = truncateAtSafeBoundary([rawText], partialReasons);
+    const diff = truncateAtSafeBoundary(rawText.length > 0 ? [rawText] : [], partialReasons);
     return {
       diff,
       headSha,
@@ -211,19 +340,41 @@ export function captureGitDiff(options) {
   }
 
   const headSha = resolveHeadShaOrNull(topLevel);
-  const stagedBuf = runGit(topLevel, ["diff", "--cached", ...diffFlags, "--"]);
-  const unstagedBuf = runGit(topLevel, ["diff", ...diffFlags, "--"]);
-  const stagedText = stagedBuf.toString("utf8");
-  const unstagedText = unstagedBuf.toString("utf8");
+  const stagedBuf = runGitDiffBuffer(
+    topLevel,
+    ["diff", "--cached", ...diffFlags, "--"],
+    partialReasons,
+    maxGitBuffer
+  );
+  const unstagedBuf = runGitDiffBuffer(topLevel, ["diff", ...diffFlags, "--"], partialReasons, maxGitBuffer);
+  const stagedRecheckBuf = runGitDiffBuffer(
+    topLevel,
+    ["diff", "--cached", ...diffFlags, "--"],
+    partialReasons,
+    maxGitBuffer
+  );
+  if (!stagedBuf.equals(stagedRecheckBuf)) {
+    partialReasons.push(
+      "Git index changed concurrently while capturing staged and unstaged diffs; re-run on a settled worktree."
+    );
+  }
+
+  const stagedText = decodeDiffBufferLossless(stagedBuf, partialReasons);
+  const unstagedText = decodeDiffBufferLossless(unstagedBuf, partialReasons);
   assertPlainUnifiedDiff(stagedText);
   assertPlainUnifiedDiff(unstagedText);
 
   const chunks = [];
-  if (stagedText.trim().length > 0) chunks.push(stagedText.trimEnd());
-  if (unstagedText.trim().length > 0) chunks.push(unstagedText.trimEnd());
+  if (stagedText.length > 0) chunks.push(stagedText);
+  if (unstagedText.length > 0) chunks.push(unstagedText);
 
-  let runningBytes = chunks.reduce((acc, item) => acc + Buffer.byteLength(item, "utf8") + 1, 0);
-  const untrackedRaw = runGit(topLevel, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  let runningBytes = Buffer.byteLength(joinPreservingChunks(chunks), "utf8");
+  const untrackedRaw = runGitDiffBuffer(
+    topLevel,
+    ["ls-files", "--others", "--exclude-standard", "-z"],
+    partialReasons,
+    maxGitBuffer
+  );
   const rawEntryBuffers = [];
   let startIdx = 0;
   for (let i = 0; i < untrackedRaw.byteLength; i++) {
@@ -235,12 +386,11 @@ export function captureGitDiff(options) {
   if (startIdx < untrackedRaw.byteLength) {
     rawEntryBuffers.push(untrackedRaw.subarray(startIdx));
   }
-  const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
   for (const rawBuf of rawEntryBuffers) {
     let relPath;
     try {
-      relPath = utf8Decoder.decode(rawBuf);
+      relPath = LOSSLESS_UTF8_DECODER.decode(rawBuf);
     } catch {
       partialReasons.push("Skipped untracked file with non-UTF-8 path.");
       continue;
@@ -260,7 +410,7 @@ export function captureGitDiff(options) {
     }
     const absPath = path.resolve(topLevel, relPath);
     const relCheck = path.relative(topLevel, absPath);
-    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    if (relCheck === ".." || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
       partialReasons.push(`Skipped untracked path outside repository root: ${relPath}`);
       continue;
     }
@@ -283,19 +433,37 @@ export function captureGitDiff(options) {
       partialReasons.push(`Skipped oversized untracked file (${stat.size} bytes): ${relPath}`);
       continue;
     }
-    const bytes = fs.readFileSync(absPath);
+    let bytes;
+    try {
+      bytes = fs.readFileSync(absPath);
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+      if (code === "ENOENT") {
+        continue;
+      }
+      partialReasons.push(`Skipped unreadable untracked file: ${relPath}`);
+      continue;
+    }
     if (bytes.includes(0)) {
       partialReasons.push(`Skipped binary untracked file: ${relPath}`);
       continue;
     }
-    const patch = buildUntrackedFilePatch(relPosix, bytes.toString("utf8"));
+    let decodedContent;
+    try {
+      decodedContent = LOSSLESS_UTF8_DECODER.decode(bytes);
+    } catch {
+      partialReasons.push(`Skipped untracked file with non-UTF-8 content: ${relPath}`);
+      continue;
+    }
+    const patch = buildUntrackedFilePatch(relPosix, decodedContent);
+    const sepBytes = chunks.length > 0 && !chunks[chunks.length - 1].endsWith("\n") ? 1 : 0;
     const patchBytes = Buffer.byteLength(patch, "utf8");
-    if (runningBytes + patchBytes > MAX_DIFF_BYTES) {
+    if (runningBytes + sepBytes + patchBytes > MAX_DIFF_BYTES) {
       partialReasons.push(`Untracked file exceeded remaining ${MAX_DIFF_BYTES}-byte diff budget: ${relPosix}`);
       continue;
     }
-    chunks.push(patch.trimEnd());
-    runningBytes += patchBytes + 1;
+    chunks.push(patch);
+    runningBytes += sepBytes + patchBytes;
   }
 
   const diff = truncateAtSafeBoundary(chunks, partialReasons);
@@ -428,6 +596,7 @@ function parseCliArgs(argv) {
   const subcommand = args[0] || "";
   const flags = {
     repoDir: ".",
+    hasBase: false,
     baseRef: null,
     prBodyFile: null,
     file: null,
@@ -438,7 +607,8 @@ function parseCliArgs(argv) {
     if (token === "--repo-dir" && i + 1 < args.length) {
       flags.repoDir = args[++i];
     } else if (token === "--base" && i + 1 < args.length) {
-      flags.baseRef = args[++i];
+      flags.hasBase = true;
+      flags.baseRef = validateGitRef(args[++i]);
     } else if (token === "--pr-body-file" && i + 1 < args.length) {
       flags.prBodyFile = args[++i];
     } else if (token === "--file" && i + 1 < args.length) {
@@ -458,6 +628,7 @@ function printUsage() {
     [
       "Usage:",
       "  mergelock-mcp.mjs verify-diff [--repo-dir <dir>] [--base <git-ref>] [--pr-body-file <path>]",
+      "  mergelock-mcp.mjs dump-diff [--repo-dir <dir>] [--base <git-ref>]",
       "  mergelock-mcp.mjs verify-receipt --file <path>",
       "",
       "Environment:",
@@ -477,6 +648,22 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
 
   const mcpUrl = env.MERGELOCK_MCP_URL || DEFAULT_MCP_URL;
 
+  if (subcommand === "dump-diff") {
+    const captured = captureGitDiff({
+      repoDir: flags.repoDir,
+      baseRef: flags.hasBase ? flags.baseRef : null,
+    });
+    return {
+      exitCode: captured.partialReasons.length > 0 ? 3 : 0,
+      output: {
+        diff: captured.diff,
+        repo_name: captured.repoName,
+        head_sha: captured.headSha,
+        partial_reasons: captured.partialReasons,
+      },
+    };
+  }
+
   if (subcommand === "verify-diff") {
     const apiKey = String(env.MERGELOCK_API_KEY || "").trim();
     if (!apiKey) {
@@ -486,9 +673,9 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
     }
     const captured = captureGitDiff({
       repoDir: flags.repoDir,
-      baseRef: flags.baseRef,
+      baseRef: flags.hasBase ? flags.baseRef : null,
     });
-    if (!captured.diff.trim()) {
+    if (captured.diff.length === 0) {
       if (captured.partialReasons.length > 0) {
         const output = {
           effective_verdict: "PARTIAL_CHECK",
@@ -527,8 +714,9 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
       return {
         exitCode: 1,
         output: {
-          effective_verdict: "ERROR",
           ...payload,
+          effective_verdict: "ERROR",
+          partial_reasons: captured.partialReasons,
         },
       };
     }
@@ -537,9 +725,9 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
       return {
         exitCode: 3,
         output: {
+          ...payload,
           effective_verdict: "HELD",
           partial_reasons: captured.partialReasons,
-          ...payload,
         },
       };
     }
@@ -563,9 +751,9 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
     return {
       exitCode,
       output: {
+        ...payload,
         effective_verdict: effectiveVerdict,
         partial_reasons: captured.partialReasons,
-        ...payload,
       },
     };
   }
@@ -608,7 +796,7 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
     };
   }
 
-  throw new Error(`Unknown command '${subcommand}'. Expected 'verify-diff' or 'verify-receipt'.`);
+  throw new Error(`Unknown command '${subcommand}'. Expected 'verify-diff', 'dump-diff', or 'verify-receipt'.`);
 }
 
 const isDirectExecution =

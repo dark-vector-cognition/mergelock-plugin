@@ -11,7 +11,8 @@ When enabled in Antigravity, this plugin adds:
 1. **Receipt verification (`mergelock_verify_receipt`)** works immediately with zero authentication. Paste any `mergelock-receipt` (`v1` or `v2`) JSON object, receipt chain, or override attestation and ask Antigravity to verify it against MergeLock's official Ed25519 public keys.
 2. **Diff integrity pre-flight (`mergelock_verify_diff`)** evaluates staged, unstaged, untracked, or branch diffs before you open a pull request:
    - Issue a validation-only workspace key (`mlk_...`) in one click at https://mergelock.darkvectorcognition.ai/welcome
-   - Authenticate your `mergelock` server in **Customizations > Installed > MCP Servers** (or set `MERGELOCK_API_KEY="mlk_..."` in your shell environment when running the bundled helper script).
+   - Add the bearer credential in Antigravity's local MCP configuration (**Customizations > Installed > MCP Servers > mergelock**, or your local user `mcp_config.json` under `headers: { "Authorization": "Bearer mlk_..." }`). Never write your `mlk_` key into this plugin repository's tracked `mcp_config.json`.
+   - Alternatively, export `MERGELOCK_API_KEY="mlk_..."` in your shell environment when running the bundled helper script (`skills/mergelock/scripts/mergelock-mcp.mjs`).
 
 ## What MergeLock Checks
 

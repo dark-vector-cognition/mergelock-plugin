@@ -16,9 +16,9 @@ This single repository packages the official MergeLock Remote MCP connection (`h
 
 | Client | Command |
 | --- | --- |
-| **Antigravity** | `agy plugin install https://github.com/dark-vector-cognition/mergelock-plugin` |
+| **Antigravity** | `agy plugin install https://github.com/dark-vector-cognition/mergelock-plugin` (then add `Authorization: Bearer mlk_...` in local Customizations > Installed > MCP Servers) |
 | **Claude Code** | `/plugin marketplace add dark-vector-cognition/mergelock-plugin` then `/plugin install mergelock@mergelock` |
-| **Claude Code (MCP only)** | `claude mcp add --transport http mergelock https://mergelock.darkvectorcognition.ai/mcp --header "Authorization: Bearer mlk_YOUR_KEY"` |
+| **Claude Code (MCP with env ref)** | `claude mcp add-json mergelock '{"type":"http","url":"https://mergelock.darkvectorcognition.ai/mcp","headers":{"Authorization":"Bearer ${MERGELOCK_API_KEY}"}}' --scope user` |
 | **Skills CLI (Codex, Cursor, 35+ agents)** | `npx skills add dark-vector-cognition/mergelock-plugin` |
 
 ## Authentication

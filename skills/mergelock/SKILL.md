@@ -10,8 +10,8 @@ MergeLock is a deterministic git diff integrity clearinghouse (0 LLMs, 0 raw dif
 ## 1. Choose the Execution Path
 
 1. **Connected MCP tools available (`mergelock_verify_diff` / `mergelock_verify_receipt`):**
-   - Prefer calling the host's connected MCP tools directly when they are present in your tool list.
-   - For `mergelock_verify_diff`, capture the complete unified diff first using `--no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/` (never rely on user `color.ui=always` settings). Include staged (`git diff --cached`), unstaged (`git diff`), and untracked files unless the user asked for a specific commit or branch range (`git diff <base>...<head_sha>`).
+   - Prefer calling the host's connected MCP tools directly when they are present and authenticated in your tool list.
+   - For `mergelock_verify_diff`, generate the complete unified diff payload using the same lossless capture procedure as the bundled helper (`node "<path-to-skill>/scripts/mergelock-mcp.mjs" dump-diff --repo-dir .`, or `--base <ref>` for branch diffs). That command runs `--no-color --no-ext-diff --no-textconv --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/`, captures staged (`git diff --cached`), unstaged (`git diff`), and untracked regular files, verifies index consistency across reads, and outputs `{ diff, repo_name, head_sha, partial_reasons }`. If `partial_reasons` is non-empty, treat any server `PASS` as `PARTIAL_CHECK` rather than a complete pass.
 2. **No connected MCP server (or auth header not configured in host):**
    - Use the bundled zero-dependency Node 20+ helper script located alongside this skill (`scripts/mergelock-mcp.mjs`).
    - Never pass API keys on the command line where process listings (`ps`) can expose them; read `MERGELOCK_API_KEY` from the environment.
@@ -34,7 +34,11 @@ node "<path-to-skill>/scripts/mergelock-mcp.mjs" verify-diff --repo-dir . --base
 
 ### Exit codes and verdict handling
 
-- **`0` (`PASS`):** All evaluated diff integrity checks passed with complete diff coverage.
+Always inspect `effective_verdict` in the JSON output before reporting a verified pass:
+
+- **`0` (`PASS` or `NO_CHANGES`):**
+  - `effective_verdict: "PASS"` (`evaluated: true`): All evaluated diff integrity checks passed with complete diff coverage.
+  - `effective_verdict: "NO_CHANGES"` (`evaluated: false`): Clean worktree or empty branch range; no diff was sent to MCP and this is not a verified `PASS`.
 - **`2` (`FAIL`):** Blocking integrity findings were detected. Report every finding (`ruleId`, `file`, `line`, `severity`, `message`) accurately without hiding or rewriting any finding.
 - **`3` (`ACTION_REQUIRED`, `HELD`, or `PARTIAL_CHECK`):**
   - `PARTIAL_CHECK`: Diff capture skipped files (for example symlinks or > 256,000-byte cap). Never report `PARTIAL_CHECK` as verified or clean.

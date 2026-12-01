@@ -123,10 +123,10 @@ test("mergelock-mcp.mjs: URL/ref validation, color.ui=always, staged/untracked/s
   assert.throws(() => validateGitRef("main..HEAD"), /Invalid Git ref/);
   assert.throws(() => validateGitRef("HEAD@{1}"), /Invalid Git ref/);
 
-  // Raw escape byte inside tracked content line is allowed; ANSI on diff control header is rejected
+  // Raw escape byte inside tracked content line (including a '+ ++ ' line inside a hunk) is allowed; ANSI on diff control header is rejected
   assert.doesNotThrow(() =>
     assertPlainUnifiedDiff(
-      "diff --git a/src/ansi.ts b/src/ansi.ts\n--- a/src/ansi.ts\n+++ b/src/ansi.ts\n@@ -0,0 +1 @@\n+const esc = '\x1b[31m';\n"
+      "diff --git a/src/ansi.ts b/src/ansi.ts\n--- a/src/ansi.ts\n+++ b/src/ansi.ts\n@@ -0,0 +1,2 @@\n+const esc = '\x1b[31m';\n+++ content line with \x1b inside hunk\n"
     )
   );
   assert.throws(
@@ -184,11 +184,35 @@ test("mergelock-mcp.mjs: URL/ref validation, color.ui=always, staged/untracked/s
     assert.ok(captured.diff.includes("Subproject commit"), "Must capture gitlink change despite ignoreSubmodules=all");
     assert.equal(captured.partialReasons.length, 0);
 
-    // Symlink + oversized file trigger partialReasons
+    // Symlink + oversized file + non-UTF8 untracked file + CRLF + ..notes.txt + trailing blank context line
+    fs.writeFileSync(path.join(repoDir, "..notes.txt"), "dotdot\r\nsecond\r\n", "utf8");
+    const withDotDot = captureGitDiff({ repoDir });
+    assert.ok(withDotDot.diff.includes("+++ b/..notes.txt"), "Valid in-repo ..notes.txt must not be skipped");
+    assert.ok(withDotDot.diff.includes("+dotdot\r\n+second\r\n"), "CRLF in untracked files must be preserved");
+    assert.equal(withDotDot.partialReasons.length, 0);
+
+    // Trailing blank context line (' \n') in tracked diff must stay intact
+    fs.writeFileSync(path.join(repoDir, "blankctx.txt"), "old\n\n", "utf8");
+    execFileSync("git", ["add", "blankctx.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add blankctx"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "blankctx.txt"), "new\n\n", "utf8");
+    const blankCtxCap = captureGitDiff({ repoDir });
+    assert.ok(blankCtxCap.diff.includes("-old\n+new\n \n"), "Trailing blank context line must be preserved");
+
+    // Non-UTF-8 untracked file marks partialReasons instead of substituting U+FFFD
+    fs.writeFileSync(path.join(repoDir, "latin1.txt"), Buffer.from([0xe9, 0x0a]));
     fs.symlinkSync(path.join(repoDir, "index.test.js"), path.join(repoDir, "link.js"));
     fs.writeFileSync(path.join(repoDir, "huge.txt"), "x".repeat(MAX_DIFF_BYTES + 1024), "utf8");
     const partialCap = captureGitDiff({ repoDir });
-    assert.ok(partialCap.partialReasons.length >= 2, "Symlink and oversized file must record partialReasons");
+    assert.ok(partialCap.partialReasons.length >= 3, "Non-UTF8, symlink, and oversized file must record partialReasons");
+    assert.equal(partialCap.diff.includes("\uFFFD"), false);
+
+    // maxGitBuffer overflow converts to PARTIAL_CHECK rather than throwing exit 1
+    const overflowCap = captureGitDiff({ repoDir, maxGitBuffer: 64 });
+    assert.ok(
+      overflowCap.partialReasons.some((r) => r.includes("capture buffer")),
+      "Git maxBuffer overflow must record partial reason"
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -321,12 +345,43 @@ test("mergelock-mcp.mjs: end-to-end CLI verify-diff (JSON + SSE + PARTIAL_CHECK 
     assert.equal(heldRes.exitCode, 3);
     assert.equal(heldRes.output.effective_verdict, "HELD");
 
-    // 4. Partial capture + server PASS -> PARTIAL_CHECK (exitCode 3, never false PASS)
+    // 4. Partial capture + server PASS (even if server returns misleading effective_verdict/partial_reasons) -> PARTIAL_CHECK (exitCode 3)
     mode = "PASS";
     fs.symlinkSync(path.join(tmpRepo, "a.test.js"), path.join(tmpRepo, "untracked-link.js"));
-    const partialRes = await runCli(["node", "mergelock-mcp.mjs", "verify-diff", "--repo-dir", tmpRepo], env);
+    const partialRes = await runCli(
+      ["node", "mergelock-mcp.mjs", "verify-diff", "--repo-dir", tmpRepo],
+      env,
+      async (_url, init) => {
+        const rpc = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              structuredContent: {
+                verdict: "PASS",
+                effective_verdict: "PASS",
+                partial_reasons: [],
+                evaluated: true,
+                quota_exceeded: false,
+              },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+    );
     assert.equal(partialRes.exitCode, 3);
     assert.equal(partialRes.output.effective_verdict, "PARTIAL_CHECK");
+    assert.ok(partialRes.output.partial_reasons.length >= 1);
+
+    // Explicit empty --base "" must be rejected, and dump-diff must return JSON capture
+    await assert.rejects(() =>
+      runCli(["node", "mergelock-mcp.mjs", "verify-diff", "--repo-dir", tmpRepo, "--base", ""], env)
+    );
+    const dumpRes = await runCli(["node", "mergelock-mcp.mjs", "dump-diff", "--repo-dir", tmpRepo], env);
+    assert.equal(dumpRes.exitCode, 3);
+    assert.ok(typeof dumpRes.output.diff === "string" && dumpRes.output.partial_reasons.length >= 1);
 
     // 5. Zero-auth verify-receipt -> sends NO Authorization header, exitCode 0 on valid, 2 on invalid
     const rcptFile = path.join(tmpRepo, "receipt.json");
