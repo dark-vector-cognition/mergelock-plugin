@@ -301,6 +301,57 @@ function truncateAtSafeBoundary(chunks, partialReasons) {
   return kept;
 }
 
+function readCheckedUntrackedFile(root, filePath, expected) {
+  const relative = path.relative(root, filePath);
+  const parents = [];
+  let parent = root;
+  for (const part of relative.split(path.sep).slice(0, -1)) {
+    parent = path.join(parent, part);
+    const state = fs.lstatSync(parent);
+    if (!state.isDirectory() || state.isSymbolicLink()) {
+      throw new Error("Untracked parent is not a regular directory.");
+    }
+    parents.push({ name: parent, dev: state.dev, ino: state.ino });
+  }
+  const actual = path.relative(fs.realpathSync(root), fs.realpathSync(filePath));
+  if (actual === ".." || actual.startsWith(".." + path.sep) || path.isAbsolute(actual)) {
+    throw new Error("Untracked file resolved outside the repository.");
+  }
+  if (typeof fs.constants.O_NOFOLLOW !== "number") {
+    throw new Error("This platform cannot safely capture untracked files without symlink following.");
+  }
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+  const fd = fs.openSync(filePath, flags);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino || opened.size > MAX_DIFF_BYTES) {
+      throw new Error("Untracked file changed before capture.");
+    }
+    const buffer = Buffer.alloc(MAX_DIFF_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    const after = fs.fstatSync(fd);
+    const named = fs.lstatSync(filePath);
+    const changed = length > MAX_DIFF_BYTES || !named.isFile() || named.isSymbolicLink() ||
+      named.dev !== opened.dev || named.ino !== opened.ino ||
+      after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs ||
+      length !== after.size;
+    if (changed || parents.some((entry) => {
+      const state = fs.lstatSync(entry.name);
+      return !state.isDirectory() || state.isSymbolicLink() || state.dev !== entry.dev || state.ino !== entry.ino;
+    })) {
+      throw new Error("Untracked path changed during capture.");
+    }
+    return buffer.subarray(0, length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function captureGitDiff(options) {
   const repoDir = path.resolve(options.repoDir || ".");
   const maxGitBuffer = options.maxGitBuffer || GIT_MAX_BUFFER;
@@ -435,7 +486,7 @@ export function captureGitDiff(options) {
     }
     let bytes;
     try {
-      bytes = fs.readFileSync(absPath);
+      bytes = readCheckedUntrackedFile(topLevel, absPath, stat);
     } catch (err) {
       const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
       if (code === "ENOENT") {
@@ -733,6 +784,19 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
     }
 
     const rawVerdict = String(payload.verdict || "ACTION_REQUIRED");
+    if (rawVerdict === "PASS" && (payload.evaluated !== true ||
+      !Array.isArray(payload.findings) || payload.finding_count !== payload.findings.length ||
+      payload.findings.some((finding) => finding?.severity === "block"))) {
+      return {
+        exitCode: 1,
+        output: {
+          ...payload,
+          effective_verdict: "ERROR",
+          reason: "Inconsistent PASS response: evaluation and matching non-blocking findings are required.",
+          partial_reasons: captured.partialReasons,
+        },
+      };
+    }
     const isPartial = captured.partialReasons.length > 0;
     const effectiveVerdict =
       rawVerdict === "FAIL"

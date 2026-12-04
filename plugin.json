@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mergelock",
   "displayName": "MergeLock",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Deterministic git diff integrity checks (0 LLMs, 0 raw diffs stored) and cryptographic Ed25519 receipt verification via the MergeLock Remote MCP clearinghouse.",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
