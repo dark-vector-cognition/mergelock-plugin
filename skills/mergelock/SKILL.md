@@ -13,8 +13,10 @@ MergeLock is a deterministic git diff integrity clearinghouse (0 LLMs, 0 raw dif
    - Prefer calling the host's connected MCP tools directly when they are present and authenticated in your tool list.
    - For `mergelock_verify_diff`, generate the complete unified diff payload using the same lossless capture procedure as the bundled helper (`node "<path-to-skill>/scripts/mergelock-mcp.mjs" dump-diff --repo-dir .`, or `--base <ref>` for branch diffs). That command runs `--no-color --no-ext-diff --no-textconv --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/`, captures staged (`git diff --cached`), unstaged (`git diff`), and untracked regular files, verifies index consistency across reads, and outputs `{ diff, repo_name, head_sha, partial_reasons }`. If `partial_reasons` is non-empty, treat any server `PASS` as `PARTIAL_CHECK` rather than a complete pass.
 2. **No connected MCP server (or auth header not configured in host):**
-   - Use the bundled zero-dependency Node 20+ helper script located alongside this skill (`scripts/mergelock-mcp.mjs`).
+   - Use the bundled Node 20+ helper script located alongside this skill (`scripts/mergelock-mcp.mjs`).
    - Never pass API keys on the command line where process listings (`ps`) can expose them; read `MERGELOCK_API_KEY` from the environment.
+
+Untracked-file capture additionally uses the bundled Python 3 reader (`scripts/read-untracked.py`) with directory-relative opens and no symlink following. Missing Python or unsupported directory-relative access yields `PARTIAL_CHECK`. No credential is passed to that reader.
 
 ## 2. Verifying a Local Working-Tree or Branch Diff
 

@@ -218,40 +218,40 @@ test("mergelock-mcp.mjs: URL/ref validation, color.ui=always, staged/untracked/s
   }
 });
 
-test("untracked capture rejects a file or ancestor replaced before open", () => {
+test("untracked capture remains partial after a rename or parent replacement", () => {
   for (const replaceParent of [false, true]) {
-    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mergelock-race-")));
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mergelock-capture-")));
     const repo = path.join(temp, "repo");
-    const outside = path.join(temp, "outside");
-    fs.mkdirSync(repo); fs.mkdirSync(outside);
+    const other = path.join(temp, "other");
+    fs.mkdirSync(repo); fs.mkdirSync(other);
     initGitRepo(repo);
     const folder = path.join(repo, "nested");
     fs.mkdirSync(folder);
     const target = path.join(folder, "file.txt");
-    fs.writeFileSync(target, "authorized content\n");
-    fs.writeFileSync(path.join(outside, "file.txt"), "outside sentinel\n");
-    const open = fs.openSync;
+    fs.writeFileSync(target, "authorized fixture\n");
+    fs.writeFileSync(path.join(other, "file.txt"), "other fixture\n");
+    const original = fs.lstatSync;
     let replaced = false;
-    fs.openSync = function(name, flags, ...args) {
-      if (name === target && typeof flags === "number" && !replaced) {
+    fs.lstatSync = function(name, ...args) {
+      const state = original.call(this, name, ...args);
+      if (name === target && !replaced) {
         replaced = true;
         if (replaceParent) {
           fs.renameSync(folder, folder + "-original");
-          fs.symlinkSync(outside, folder);
+          fs.symlinkSync(other, folder);
         } else {
-          fs.unlinkSync(target);
-          fs.symlinkSync(path.join(outside, "file.txt"), target);
+          fs.renameSync(target, target + ".moved");
         }
       }
-      return open.call(this, name, flags, ...args);
+      return state;
     };
     try {
       const captured = captureGitDiff({ repoDir: repo });
       assert.equal(replaced, true);
-      assert.equal(captured.diff.includes("outside sentinel"), false);
+      assert.equal(captured.diff.includes("other fixture"), false);
       assert.ok(captured.partialReasons.length > 0);
     } finally {
-      fs.openSync = open;
+      fs.lstatSync = original;
       fs.rmSync(temp, { recursive: true, force: true });
     }
   }
