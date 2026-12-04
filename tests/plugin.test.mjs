@@ -59,7 +59,7 @@ test("Multi-agent manifests, 512x512 logo PNG, and SKILL.md structure", () => {
   const rootPlugin = JSON.parse(fs.readFileSync(path.join(rootDir, "plugin.json"), "utf8"));
   assert.equal(rootPlugin.name, "mergelock");
   assert.equal(rootPlugin.displayName, "MergeLock");
-  assert.equal(rootPlugin.version, "1.0.0");
+  assert.equal(rootPlugin.version, "1.0.1");
   assert.equal(rootPlugin.logo, "assets/logo.png");
   assert.equal(Array.isArray(rootPlugin.suggestedPrompts), true);
   assert.equal(rootPlugin.suggestedPrompts.length, 3);
@@ -71,7 +71,7 @@ test("Multi-agent manifests, 512x512 logo PNG, and SKILL.md structure", () => {
     fs.readFileSync(path.join(rootDir, ".claude-plugin", "plugin.json"), "utf8")
   );
   assert.equal(claudePlugin.name, "mergelock");
-  assert.equal(claudePlugin.version, "1.0.0");
+  assert.equal(claudePlugin.version, "1.0.1");
   assert.equal(claudePlugin.mcpServers?.mergelock?.type, "http");
   assert.equal(claudePlugin.mcpServers?.mergelock?.url, DEFAULT_MCP_URL);
 
@@ -218,6 +218,45 @@ test("mergelock-mcp.mjs: URL/ref validation, color.ui=always, staged/untracked/s
   }
 });
 
+test("untracked capture remains partial after a rename or parent replacement", () => {
+  for (const replaceParent of [false, true]) {
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mergelock-capture-")));
+    const repo = path.join(temp, "repo");
+    const other = path.join(temp, "other");
+    fs.mkdirSync(repo); fs.mkdirSync(other);
+    initGitRepo(repo);
+    const folder = path.join(repo, "nested");
+    fs.mkdirSync(folder);
+    const target = path.join(folder, "file.txt");
+    fs.writeFileSync(target, "authorized fixture\n");
+    fs.writeFileSync(path.join(other, "file.txt"), "other fixture\n");
+    const original = fs.lstatSync;
+    let replaced = false;
+    fs.lstatSync = function(name, ...args) {
+      const state = original.call(this, name, ...args);
+      if (name === target && !replaced) {
+        replaced = true;
+        if (replaceParent) {
+          fs.renameSync(folder, folder + "-original");
+          fs.symlinkSync(other, folder);
+        } else {
+          fs.renameSync(target, target + ".moved");
+        }
+      }
+      return state;
+    };
+    try {
+      const captured = captureGitDiff({ repoDir: repo });
+      assert.equal(replaced, true);
+      assert.equal(captured.diff.includes("other fixture"), false);
+      assert.ok(captured.partialReasons.length > 0);
+    } finally {
+      fs.lstatSync = original;
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
+});
+
 test("mergelock-mcp.mjs: end-to-end CLI verify-diff (JSON + SSE + PARTIAL_CHECK + HELD) and zero-auth verify-receipt", async () => {
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), `mergelock-plugin-cli-${process.pid}-`));
   let mode = "PASS";
@@ -333,6 +372,23 @@ test("mergelock-mcp.mjs: end-to-end CLI verify-diff (JSON + SSE + PARTIAL_CHECK 
     assert.equal(passRes.output.effective_verdict, "PASS");
     assert.equal(lastAuthHeader, "Bearer mlk_valid_plugin_test_key_123456");
 
+    for (const inconsistent of [
+      { evaluated: false, finding_count: 0, findings: [] },
+      { evaluated: true, finding_count: 1, findings: [] },
+      { evaluated: true, finding_count: 1, findings: [{ severity: "block" }] },
+      { evaluated: true },
+    ]) {
+      const result = await runCli(
+        ["node", "mergelock-mcp.mjs", "verify-diff", "--repo-dir", tmpRepo], env,
+        async (_url, init) => new Response(JSON.stringify({
+          jsonrpc: "2.0", id: JSON.parse(init.body).id,
+          result: { structuredContent: { verdict: "PASS", ...inconsistent } },
+        }), { headers: { "Content-Type": "application/json" } })
+      );
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.output.effective_verdict, "ERROR");
+    }
+
     // 2. FAIL -> exitCode 2
     mode = "FAIL";
     const failRes = await runCli(["node", "mergelock-mcp.mjs", "verify-diff", "--repo-dir", tmpRepo], env);
@@ -362,6 +418,8 @@ test("mergelock-mcp.mjs: end-to-end CLI verify-diff (JSON + SSE + PARTIAL_CHECK 
                 verdict: "PASS",
                 effective_verdict: "PASS",
                 partial_reasons: [],
+                findings: [],
+                finding_count: 0,
                 evaluated: true,
                 quota_exceeded: false,
               },

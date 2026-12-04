@@ -26,7 +26,9 @@ This single repository packages the official MergeLock Remote MCP connection (`h
 - **`mergelock_verify_receipt` (Zero-Auth):** Verifies any `mergelock-receipt` (`v1` or `v2`) JSON object, receipt hash chain (up to 100 receipts), or `mergelock-override-attestation.v1` against MergeLock's official Ed25519 public keys (`https://mergelock.darkvectorcognition.ai/.well-known/mergelock-keys.json`). No account or API key is required.
 - **`mergelock_verify_diff` (Workspace Key):** Evaluates unified git diffs before commit or pull request creation. Issue a validation-only `mlk_...` key in one click at https://mergelock.darkvectorcognition.ai/welcome (`mlk_` keys cannot modify billing, rotate keys, or alter repository slots).
 
-When running in an agent environment without a native HTTP MCP client (such as standalone local Codex runs), export `MERGELOCK_API_KEY="mlk_..."` in your shell environment; the `mergelock` skill uses the bundled zero-dependency Node 20+ helper (`skills/mergelock/scripts/mergelock-mcp.mjs`).
+When running in an agent environment without a native HTTP MCP client (such as standalone local Codex runs), export `MERGELOCK_API_KEY="mlk_..."` in your shell environment; the `mergelock` skill uses the bundled Node 20+ helper (`skills/mergelock/scripts/mergelock-mcp.mjs`).
+
+Untracked-file capture also requires Python 3 with directory-relative file access. The reader opens each path component through a held directory handle without following symlinks. Missing Python support or any failed read produces `PARTIAL_CHECK`; it never becomes a clean pass. Tracked and committed diff capture remains in Git.
 
 ## Tools Provided
 

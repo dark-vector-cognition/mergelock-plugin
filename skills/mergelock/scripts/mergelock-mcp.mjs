@@ -301,6 +301,17 @@ function truncateAtSafeBoundary(chunks, partialReasons) {
   return kept;
 }
 
+function readCheckedUntrackedFile(root, filePath) {
+  const helper = fileURLToPath(new URL("./read-untracked.py", import.meta.url));
+  return execFileSync("python3", ["-I", helper, root, path.relative(root, filePath), String(MAX_DIFF_BYTES)], {
+    encoding: "buffer",
+    maxBuffer: MAX_DIFF_BYTES + 1,
+    timeout: 10_000,
+    env: { PATH: process.env.PATH || "/usr/bin:/bin" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
 export function captureGitDiff(options) {
   const repoDir = path.resolve(options.repoDir || ".");
   const maxGitBuffer = options.maxGitBuffer || GIT_MAX_BUFFER;
@@ -435,12 +446,8 @@ export function captureGitDiff(options) {
     }
     let bytes;
     try {
-      bytes = fs.readFileSync(absPath);
-    } catch (err) {
-      const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
-      if (code === "ENOENT") {
-        continue;
-      }
+      bytes = readCheckedUntrackedFile(topLevel, absPath);
+    } catch {
       partialReasons.push(`Skipped unreadable untracked file: ${relPath}`);
       continue;
     }
@@ -733,6 +740,19 @@ export async function runCli(argv = process.argv, env = process.env, fetchImpl =
     }
 
     const rawVerdict = String(payload.verdict || "ACTION_REQUIRED");
+    if (rawVerdict === "PASS" && (payload.evaluated !== true ||
+      !Array.isArray(payload.findings) || payload.finding_count !== payload.findings.length ||
+      payload.findings.some((finding) => finding?.severity === "block"))) {
+      return {
+        exitCode: 1,
+        output: {
+          ...payload,
+          effective_verdict: "ERROR",
+          reason: "Inconsistent PASS response: evaluation and matching non-blocking findings are required.",
+          partial_reasons: captured.partialReasons,
+        },
+      };
+    }
     const isPartial = captured.partialReasons.length > 0;
     const effectiveVerdict =
       rawVerdict === "FAIL"
